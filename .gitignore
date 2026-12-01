@@ -1,0 +1,3 @@
+# remember-plugin session logs, not source
+.remember/
+__pycache__/
