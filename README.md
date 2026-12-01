@@ -58,7 +58,8 @@ that gap with evidence and names the smallest next step that closes it.
 
 It only judges. It **never changes source code**, CLAUDE.md or dependencies unless the
 user's task separately authorizes it. Its own writes are limited to `GOAL.md`,
-`.goal-advisor/`, and checkbox lines in `HANDOFF.md`.
+`.goal-advisor/`, and checkbox lines in `HANDOFF.md`. If HANDOFF.md has no `## Needs you` or
+`## Follow-ups` section, it creates that section at the end of the file.
 
 ### It scales to the project
 
@@ -74,7 +75,7 @@ user's task separately authorizes it. Its own writes are limited to `GOAL.md`,
 | Invocation | What happens | Writes |
 |---|---|---|
 | `/goal-advisor` (= `quick`) | Current task and changed code vs. the current goal. Chat only. | nothing |
-| `/goal-advisor full` | Whole milestone or project: architecture, runtime paths, dependencies, history since the last goal revision. | snapshot in `.goal-advisor/history/`, HANDOFF routing |
+| `/goal-advisor full` | Whole milestone or project: architecture, runtime paths, dependencies, history since the last goal revision. | snapshot in `.goal-advisor/history/`, `.goal-advisor/latest.json`, HANDOFF routing |
 | `/goal-advisor sync` | Create or update `GOAL.md` from explicit user decisions. Run it first on a new project and after a pivot. | `GOAL.md` |
 | `/goal-advisor report html` | `full`, then render the HTML report. | `.goal-advisor/reports/*.html` |
 | `/goal-advisor supervise` | Short checkpoint reviews at the project's own checkpoints for this session. | GOAL.md, `.goal-advisor/`, HANDOFF routing |
@@ -117,8 +118,9 @@ Plain phrasing also triggers it: "are we on track?", "has this gotten too compli
    nothing. Results are counts ("3 of 5 verified"), never percentages or half credit.
 5. **Direction verdict:** `aligned` · `mixed` · `diverging` · `undetermined`, with
    confidence and the concrete mismatch.
-6. **Next steps**, ordered by blockers → correctness → costly drift → missing criteria →
-   deferrable cleanup. Priorities: **P0** critical blocker · **P1** goal progress or worthwhile
+6. **Next steps**, ordered: resolve an ambiguity that changes the target → correctness and
+   safety failures → costly drift that blocks required work → missing criteria → deferrable
+   cleanup. Priorities: **P0** critical blocker · **P1** goal progress or worthwhile
    simplification · **P2** deferrable cleanup. At most three project-specific guardrails.
 7. **Route, don't just report.** In `full` / `report` / `supervise`:
    - a decision only the user can make → `HANDOFF.md ## Needs you`:
@@ -150,9 +152,10 @@ because of a pivot.
 ### Files it writes in a target project
 
 ```
-GOAL.md                                   goal registry (sync only)
+GOAL.md                                   goal registry (sync, and supervise for confirmed decisions)
 .goal-advisor/history/<UTC stamp>-<mode>.json   one snapshot per full/report/supervise run, never overwritten
-.goal-advisor/reports/<stamp>-<mode>.html       HTML report (only when asked)
+.goal-advisor/reports/<stamp>-<mode>.html       HTML report (only when asked); <stamp> comes from the
+                                          snapshot's generated_at, in its own offset (not UTC)
 .goal-advisor/latest.json                 small stable summary for local tools (e.g. the Athena page)
 ```
 
@@ -165,7 +168,7 @@ The skill asks once whether `.goal-advisor/` is committed or ignored (default: c
 ### `measure.py`: repository metrics
 
 ```bash
-python3 skills/goal-advisor/scripts/measure.py /abs/path/to/repo --since <goal-revision-ref> \
+python3 skills/goal-advisor/scripts/measure.py /abs/path/to/repo [--since <goal-revision-ref>] \
   [--threshold 400] [--include GLOB ...] [--exclude GLOB ...]
 ```
 
@@ -173,13 +176,19 @@ It prints the `metrics` JSON block, which is pasted unchanged into a snapshot:
 
 - **Lines per tracked source file** as a distribution (p50 / p90 / max, the count above
   `--threshold`, the five largest files). It never reports a bare total, because a total
-  hides its own outliers.
-- **Dependencies** from `package.json`, `requirements*.txt`, `pyproject.toml`, `go.mod`,
-  `Cargo.toml`, `Package.swift`, `Gemfile` and `composer.json`: the total, plus what was added
-  or removed since `--since`.
-- **Commits since** the goal-revision ref.
-- Only `git ls-files` files count. Vendored, generated, lock and build paths are excluded. It
-  uses `git -C` and never `cd`s.
+  hides its own outliers. Only files with source-code extensions count (`SOURCE_EXT` in the
+  script). HTML, CSS and Markdown count only when passed with `--include`.
+- **Dependencies** from `package.json`, `requirements.txt` (in any folder),
+  `requirements/*.txt`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `Package.swift`, `Gemfile`
+  and `composer.json`. It reports the total and, with `--since`, what was added or removed.
+  Other files such as `requirements-dev.txt` are not read.
+- **Commits since** the goal-revision ref (only with `--since`).
+- **`ignored_under_source_dirs`**: the number of git-ignored paths under the top-level source
+  folders. A non-zero count means the working tree may differ from what the repository
+  contains.
+- Only `git ls-files` files count. Vendored, lock, build and generated paths are excluded.
+  The `*generated*` pattern matches any path containing "generated", e.g.
+  `src/generatedReport.py`. It uses `git -C` and never `cd`s.
 
 ### `render_report.py`: chat and HTML reports
 
@@ -189,18 +198,31 @@ python3 skills/goal-advisor/scripts/render_report.py SNAPSHOT.json --format html
 ```
 
 - `md` prints the chat report. `html` writes one self-contained page (inline SVG, no external
-  assets) to `.goal-advisor/reports/`.
-- Using the earlier snapshots in `--history`, it computes a **since last audit** section
-  (goal, criterion and finding transitions) and draws two trends: criteria verified vs.
-  total, and drift findings over time.
-- Every string passes through a **secret scrub** (private keys, `sk-`/`ghp_`/`xox*`/AWS
-  keys, JWTs, `password=`-style pairs, long hex) before it is rendered.
-- `--latest` also writes `.goal-advisor/latest.json`.
+  assets). Without `--out`, the page goes to `reports/` next to the `--history` folder, which
+  is `.goal-advisor/reports/` in normal use.
+- Using the earlier snapshots in `--history`, both formats show a **since last audit**
+  section: goal, criterion and finding transitions. The HTML report also draws two trend
+  charts. The first shows criteria verified against total; the second shows drift findings
+  together with P0 blockers.
+- Every string passes through a **secret scrub** before rendering. It removes:
+  - PEM private keys
+  - `sk_`/`pk_`/`rk_`-style keys
+  - AWS `AKIA…` access key IDs
+  - GitHub `gh?_` tokens
+  - Slack `xox?-` tokens
+  - JWTs
+  - `password=`, `token=`, `secret=`, `api_key=` and `credential=` pairs
+  - any hex string of 40 or more characters. This also blanks full git SHAs: pass
+    `--since` a tag or short SHA if you want the ref visible in the report.
+- It prints a warning for a snapshot with non-standard statuses or labels, or one that has
+  a schema-1 `wbs` key.
+- `--latest` also writes `latest.json` next to the `--history` folder
+  (`.goal-advisor/latest.json`).
 
 The snapshot format (schema 2) is fully specified, with a worked example, in
 [`references/report-schema.md`](skills/goal-advisor/references/report-schema.md).
 
-Quick check that the renderer works, using that example:
+Quick check that the renderer works, using that example. Run it from this repo's root:
 
 ```bash
 mkdir -p /tmp/ga/hist
@@ -222,12 +244,24 @@ deliberately quiet:
 3. **HANDOFF.md but no GOAL.md**: on a fresh `startup` only, and only once per project (it
    tracks this in `~/.claude/goal-advisor-offered.txt`, or `$GOAL_ADVISOR_STATE` if set), it
    tells Claude to offer `/goal-advisor sync` in one line. It never creates GOAL.md itself.
-4. **GOAL.md present**: it injects context that turns on checkpoint supervision. This includes
-   the `## Current direction` section of GOAL.md (up to 40 lines), or the first 20 lines plus
-   a migration hint for an older format. If GOAL.md is iCloud-evicted (`dataless`), it skips
-   reading it so the 10-second hook timeout isn't spent on a download.
+4. **GOAL.md present**: it injects context that turns on checkpoint supervision. The injected
+   text is GOAL.md from `## Current direction` up to `## Acceptance criteria`, so it includes
+   the Goals table. It is capped at 40 lines and runs to the end of the file if there is no
+   criteria heading. For an older GOAL.md format it injects the first 20 lines plus a
+   migration hint instead. If GOAL.md is iCloud-evicted (`dataless`), it skips reading it so
+   the 10-second hook timeout isn't spent on a download.
 
-It needs `jq`. It is registered in `~/.claude/settings.json`:
+> **Supervision switches itself on.** With the hook installed, every project that has
+> **both HANDOFF.md and GOAL.md** gets checkpoint supervision at every session start
+> (`startup`, `clear`, `compact`; not `resume`), without asking. Supervision means Claude
+> runs `/goal-advisor quick` at the project's checkpoints. At each milestone boundary it runs
+> `/goal-advisor full`, which writes a snapshot and adds items to HANDOFF.md. Delete
+> GOAL.md, or remove the hook, to opt a project out. This is stronger than `SKILL.md` §10,
+> which says supervision runs "when the user asks". The hook is that standing request.
+
+It needs `jq`; without it the hook prints nothing and does nothing. The iCloud check uses
+macOS `stat -f`, so the hook is macOS-only as written. It is registered in
+`~/.claude/settings.json`:
 
 ```json
 "SessionStart": [
@@ -248,19 +282,25 @@ them:
 cd /path/to/goal-advisor        # this repo
 cp -Rp skills/goal-advisor ~/.claude/skills/
 cp -p hooks/goal-advisor-session.sh ~/.claude/hooks/
-diff -r skills/goal-advisor ~/.claude/skills/goal-advisor && echo in sync
+diff -r skills/goal-advisor ~/.claude/skills/goal-advisor \
+  && diff hooks/goal-advisor-session.sh ~/.claude/hooks/goal-advisor-session.sh && echo in sync
 ```
 
-To skip the copy step entirely, replace the installed folder with a symlink to this source.
-After that, edits here take effect in the next session:
+To skip the copy step entirely, replace the installed skill and hook with symlinks to this
+source. Edits here then take effect in the next session. Keep the backup **outside**
+`~/.claude/skills/`, otherwise it may load as a second `goal-advisor` skill. After
+symlinking, don't run the `cp` step above: it would copy the files onto themselves.
 
 ```bash
-mv ~/.claude/skills/goal-advisor ~/.claude/skills/goal-advisor.bak
-ln -s "$PWD/skills/goal-advisor" ~/.claude/skills/goal-advisor   # run from this repo's root
+# run from this repo's root
+mv ~/.claude/skills/goal-advisor ~/goal-advisor-installed.bak
+ln -s "$PWD/skills/goal-advisor" ~/.claude/skills/goal-advisor
+ln -sf "$PWD/hooks/goal-advisor-session.sh" ~/.claude/hooks/goal-advisor-session.sh
 ```
 
 For a single project instead of every project, copy `skills/goal-advisor/` into that
-project's `.claude/skills/`. To make future sessions in a project supervise automatically
+project's `.claude/skills/`. The bundled `references/claude-code-setup.md` describes
+installing from a `.skill` zip. This repo doesn't build one, so use the commands above. To make future sessions in a project supervise automatically
 without the hook, use the opt-in CLAUDE.md block in
 [`references/claude-code-setup.md`](skills/goal-advisor/references/claude-code-setup.md).
 
